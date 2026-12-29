@@ -10,6 +10,12 @@ LLVM 23), and wgpu is ruled out because WGSL has no `f64`. The first GPU backend
 cudarc 0.19.10 + an nvcc-precompiled SASS cubin, with the portable seam landed in pure Rust
 first. Read §13 before relying on anything below about cubecl.
 
+**Landed (2026-12-29):** §12 steps 2–3 are implemented in pure Rust — the defaulted
+`Backend::apply_batch` / `Backend::flush` hooks, the batched `Engine::drain` path
+(`Engine::with_backend_and_batch_max`, default `QUEUE_SIZE`, clamped to ring capacity), and the
+canonical schema tests. The default build stays `std`-only with no dependencies. Steps 4–6
+(staging encoder/decoder, GPU backend, conformance) are not started.
+
 ## 1. Goal and non-goals
 
 Goal: a second `Backend` implementation for gridclaw that runs the same command semantics as the
@@ -145,6 +151,16 @@ pub trait Backend {
   error model for a GPU backend (panic vs `Result`) should be decided in the spike; the default
   CPU API must not change.
 
+**Landed (2026-12-29).** Implemented in `src/machine.rs`: the constructor is
+`Engine::with_backend_and_batch_max(consumer, backend, bound)` (`with_backend` uses
+`QUEUE_SIZE`; the bound is clamped to the ring capacity `N`, and `0` disables batching so
+everything takes the per-command path). `Engine::drain` pops up to the bound into an
+engine-owned reusable `Vec<Command>`, calls `apply_batch` once, then runs any remainder through
+`step`/`apply`. `apply_batch` must return one `Outcome` per command (debug-asserted);
+`processed()` counts both paths. `flush` exists with a no-op default; `Engine` does not call it
+automatically, so a backend with deferred work is flushed explicitly via
+`engine.backend_mut().flush()`.
+
 ## 6. Canonical command enum and layout (fixes DESIGN.md §2)
 
 The fix is one canonical schema owned by Rust (`src/command.rs`), with no C header and no
@@ -201,6 +217,12 @@ cleanup happens in how the staging layer decodes fields, not by changing the str
 - **No generated C header.** If a schema artifact is wanted later, generate it from the Rust
   definition and test round-trip/offset parity in the build; do not hand-maintain
   `shared_types.h`.
+
+**Landed (2026-12-29).** Canonical schema tests live in `tests/canonical_schema.rs`: the
+published 0..=9 `CommandType` table, unknown-id rejection above 9 (and large ids), `Command`
+construction/decoding through `CommandType::from_u32`, the 48-byte size/align and field offsets,
+and a byte-range check for each field. `src/command.rs` numbering and layout are unchanged;
+nothing in `src/` or the tests relied on cudaclaw's retired CUDA numbering.
 
 ## 7. Batching and host→device staging
 
@@ -317,19 +339,26 @@ structs. Latency figures must be measured in the Phase 2 spike; no target is cla
 
 ## 12. Phase 2 implementation checklist (proposed, in order)
 
-1. Spike: pin cubecl/cubecl-cuda pre-release, compile an add kernel, verify `f64` arrays and
+1. [x] Spike: pin cubecl/cubecl-cuda pre-release, compile an add kernel, verify `f64` arrays and
    copy/launch APIs; record exact versions and any API gaps in this doc.
-2. Extend `Backend` with default `apply_batch`/`flush` and add `Engine` batch draining;
+   *Done, answered negatively: cubecl 0.12.0-pre.4 does not build; see §13 and
+   [PHASE2-FEASIBILITY.md](PHASE2-FEASIBILITY.md).*
+2. [x] Extend `Backend` with default `apply_batch`/`flush` and add `Engine` batch draining;
    keep all 74 current tests green and the default build `std`-only.
-3. Add the canonical schema tests (layout/offset already in `tests/ported_cudaclaw.rs`; add
+   *Landed 2026-12-29 (`src/machine.rs`, `tests/batch_drain.rs`). The 74 pre-existing tests stay
+   green; 7 unit and 7 integration tests cover the batched path. Still `std`-only, no deps.*
+3. [x] Add the canonical schema tests (layout/offset already in `tests/ported_cudaclaw.rs`; add
    enum-mapping/decoding tests) and remove any reliance on cudaclaw's CUDA numbering.
-4. Implement the staging encoder/decoder (SoA, `f64`, node id in session) and a GPU backend
+   *Landed 2026-12-29 (`tests/canonical_schema.rs`): canonical 0..=9 numbering, unknown-id
+   rejection, and 48-byte layout/offset assertions. No numbering changed; nothing relied on the
+   retired CUDA numbering.*
+4. [ ] Implement the staging encoder/decoder (SoA, `f64`, node id in session) and a GPU backend
    behind the sibling crate/feature.
-5. Port arithmetic kernels, then cell write (one cell per command), then CRDT merge; add CPU-vs-
+5. [ ] Port arithmetic kernels, then cell write (one cell per command), then CRDT merge; add CPU-vs-
    GPU conformance tests against `Machine`/`CrdtState` with conflict cases and tie-breaks.
-6. Add a batch benchmark and replace this doc's performance unknowns with measured numbers;
+6. [ ] Add a batch benchmark and replace this doc's performance unknowns with measured numbers;
    finalize the function-loss table.
-7. Non-CUDA backends (wgpu/naga) remain out of scope unless the cubecl spike shows a portability
+7. [ ] Non-CUDA backends (wgpu/naga) remain out of scope unless the cubecl spike shows a portability
    blocker.
 
 ## 13. Feasibility result (2026-12-29)

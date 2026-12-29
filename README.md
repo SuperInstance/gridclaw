@@ -9,7 +9,7 @@ build script.
 The name: **grid** is the cell grid the engine dispatches commands over, and **claw** is the
 worker that holds on to it — carried over from cudaclaw so the lineage is obvious.
 
-## Status: Phase 1 — host logic ported, 74 tests
+## Status: Phase 1 — host logic ported, 93 tests
 
 | piece | state |
 |---|---|
@@ -19,6 +19,7 @@ worker that holds on to it — carried over from cudaclaw so the lineage is obvi
 | `dispatcher` — trimmed host-side dispatch (priority, batch, backpressure) | done (Phase 1) |
 | `bridge` — `SpreadsheetBridge`: cell roots and formula tracking | done (Phase 1) |
 | `crdt` — LWW cell merge with timestamp and node tie-break | done (Phase 1) |
+| portable seam — default `apply_batch`/`flush`, batched `Engine::drain`, canonical schema tests | done (Phase 2 steps 2–3) |
 | portable GPU backend | Phase 2 — design in [docs/PHASE2.md](docs/PHASE2.md); probe result in [docs/PHASE2-FEASIBILITY.md](docs/PHASE2-FEASIBILITY.md) (cubecl does not build today; cudarc + SASS cubin is the first backend) |
 | CUDA extras (cudarc), optional | Phase 3 |
 

@@ -5,9 +5,11 @@ pub const QUEUE_SIZE: usize = 1024;
 
 /// Kinds of work a backend can be asked to do.
 ///
-/// The numeric values match cudaclaw's host-side `CommandType`. Note that
-/// `kernels/shared_types.h` in cudaclaw numbers its commands differently
-/// (EDIT_CELL = 1, SYNC_CRDT = 2, SHUTDOWN = 3); see `docs/DESIGN.md`.
+/// The numeric values are the canonical schema fixed by `docs/PHASE2.md` §6 at
+/// 0..=9. They match cudaclaw's host-side `CommandType`; the retired CUDA
+/// header (`kernels/shared_types.h`) numbered its commands differently
+/// (EDIT_CELL = 1, SYNC_CRDT = 2, SHUTDOWN = 3) and must never be used as a
+/// wire decoder. Unknown values decode to `None`, never silently to `NoOp`.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CommandType {

@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased — on top of 0.2.1
+
+Phase 2 steps 2–3: portable batch/lifecycle seam and canonical schema tests. `Cargo.toml` stays at
+0.2.1 until a publish is decided; no GPU dependency, still `std` only.
+
+- `Backend` gains defaulted `apply_batch(&mut [Command]) -> Vec<Outcome>` (per-command default)
+  and `flush(&mut self)` (no-op default); existing backends keep compiling unchanged.
+- `Engine<N, B>` adds a batched `drain` path: pops up to `batch_max` commands into an engine-owned
+  buffer, calls `apply_batch` once, then falls back to `step`/`apply` for any remainder. The
+  bound defaults to `QUEUE_SIZE` (1024), is clamped to the ring capacity `N`, and is configurable
+  via `Engine::with_backend_and_batch_max` (`0` disables batching). Outcomes stay one-per-command
+  in submission order; `processed()` and `drain()`'s return value are unchanged.
+- New `tests/canonical_schema.rs`: pins the published 0..=9 `CommandType` numbering, rejects
+  unknown ids, and asserts the 48-byte `Command` layout/offsets from `docs/PHASE2.md` §6. No
+  numbering or layout changed.
+- New `tests/batch_drain.rs` plus unit tests: order preservation vs `step`, mixed batch sizes,
+  clamped bounds, a custom backend recording batch lengths, default `apply_batch` matching
+  per-command behaviour, and `flush` default/override.
+- `docs/PHASE2.md` §12 steps 2–3 marked landed (step 1 already answered in §13).
+- 74 → 93 tests, std only, no dependencies.
+
 ## 0.2.1 — 2026-12-29
 
 Republish from HEAD so the crate on crates.io matches the repository, plus the Phase 2 probe result.
