@@ -19,7 +19,7 @@ worker that holds on to it — carried over from cudaclaw so the lineage is obvi
 | `dispatcher` — trimmed host-side dispatch (priority, batch, backpressure) | done (Phase 1) |
 | `bridge` — `SpreadsheetBridge`: cell roots and formula tracking | done (Phase 1) |
 | `crdt` — LWW cell merge with timestamp and node tie-break | done (Phase 1) |
-| portable GPU backend (cubecl) | Phase 2 — design in [docs/PHASE2.md](docs/PHASE2.md) |
+| portable GPU backend | Phase 2 — design in [docs/PHASE2.md](docs/PHASE2.md); probe result in [docs/PHASE2-FEASIBILITY.md](docs/PHASE2-FEASIBILITY.md) (cubecl does not build today; cudarc + SASS cubin is the first backend) |
 | CUDA extras (cudarc), optional | Phase 3 |
 
 ## Quick start

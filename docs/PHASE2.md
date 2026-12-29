@@ -1,8 +1,14 @@
 # Phase 2 — portable GPU backend (design)
 
-Status: **design only**. No cubecl dependency or implementation lands in this slice; version
-stays 0.2.0 and the default build stays `std`-only. Everything about cubecl's API below that is
-not marked verified is **unverified** and must be proven by a spike before it is relied on.
+Status: **design only**. No GPU dependency or implementation lands in this slice; the default
+build stays `std`-only. Everything about cubecl's API below that is not marked verified is
+**unverified** and must be proven by a spike before it is relied on.
+
+**Update (2026-12-29):** the spike has been run — see [PHASE2-FEASIBILITY.md](PHASE2-FEASIBILITY.md).
+cubecl 0.12.0-pre.4 does not build (cudarc rejects CUDA 13.5; pliron-llvm is broken against
+LLVM 23), and wgpu is ruled out because WGSL has no `f64`. The first GPU backend should be
+cudarc 0.19.10 + an nvcc-precompiled SASS cubin, with the portable seam landed in pure Rust
+first. Read §13 before relying on anything below about cubecl.
 
 ## 1. Goal and non-goals
 
@@ -325,3 +331,21 @@ structs. Latency figures must be measured in the Phase 2 spike; no target is cla
    finalize the function-loss table.
 7. Non-CUDA backends (wgpu/naga) remain out of scope unless the cubecl spike shows a portability
    blocker.
+
+## 13. Feasibility result (2026-12-29)
+
+The §12 step 1 spike was run on the fleet's Thor (sm_110a, driver 595.113, nvcc 13.5.79). Full
+record: [PHASE2-FEASIBILITY.md](PHASE2-FEASIBILITY.md). Summary of what it changes here:
+
+- **cubecl is out for now.** `cubecl-cuda 0.12.0-pre.4` does not build: its `cudarc 0.19.10`
+  rejects CUDA toolkit 13.5 in `build.rs`, and `pliron-llvm 0.20.0` imports `llvm_sys` symbols
+  that LLVM 23 removed. Both verified by building. Stable `cubecl 0.11.4` was not probed.
+- **The first GPU backend is cudarc 0.19.10 + a precompiled SASS cubin**, which does build and
+  launch on Thor (needs `CUDARC_CUDA_VERSION=13040` at build time). f64 arithmetic through that
+  path was bit-exact with the host.
+- **PTX JIT is unavailable on this box.** Toolkit 13.5 emits PTX ISA 9.5; driver 595.113 returns
+  `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`. Kernels must be compiled to `sm_110a` SASS at build time.
+- **wgpu/naga stays out of scope permanently for the f64 payload**, not conditionally: WGSL has
+  no `f64` scalar.
+- The portable seam (step 2: `apply_batch`/`flush` defaults, canonical ABI, conformance harness)
+  is unaffected and should land first, in pure Rust, with no GPU dependency.
