@@ -8,7 +8,9 @@ Phase 1: cudaclaw's CUDA-free host logic ported behind a backend trait.
 - `Dispatcher`: trimmed host-side dispatch (priority, batching, backpressure) over `Producer`/`Consumer`.
 - `SpreadsheetBridge`: cell roots and formula tracking ported from cudaclaw.
 - `CrdtState` / `LwwCell`: last-writer-wins cell merge (higher timestamp wins, higher node id breaks ties).
-- 62 tests, std only, no dependencies.
+- Ported cudaclaw's CUDA-free tests as `tests/ported_cudaclaw.rs` (12 integration tests).
+- 74 tests, std only, no dependencies.
+- Phase 2 design doc (portable cubecl GPU backend, canonical command ABI): `docs/PHASE2.md`.
 
 ## 0.1.0 — 2026-12-29
 

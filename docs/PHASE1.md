@@ -1,8 +1,8 @@
 # Phase 1 — porting cudaclaw's host logic
 
-Status: **in progress**. Delivered so far: the `Backend` trait + generic `Engine`, the
-trimmed host-side `Dispatcher`, the trimmed `SpreadsheetBridge` and the new LWW `crdt`
-module. The remaining ported tests are still open (see checklist).
+Status: **complete (74 tests)**. Delivered: the `Backend` trait + generic `Engine`, the
+trimmed host-side `Dispatcher`, the trimmed `SpreadsheetBridge`, the new LWW `crdt`
+module and the ported CUDA-free cudaclaw tests (`tests/ported_cudaclaw.rs`).
 
 ## Module map (from the all-night plan §3(e))
 
@@ -33,8 +33,9 @@ Port order: dispatcher → spreadsheet_bridge → crdt → port tests.
   (pure logic only, adapted unit tests).
 - [x] `src/crdt.rs` LWW cell merge (new code, `kernels/crdt_engine.cuh` semantics,
   deviations documented below).
-- [ ] Port the remaining non-CUDA cudaclaw unit tests.
-- [ ] Keep the 48-byte `Command` and 49,192-byte queue-size invariants (DESIGN.md §6).
+- [x] Port the remaining non-CUDA cudaclaw unit tests (`tests/ported_cudaclaw.rs`, 12 tests).
+- [x] Keep the 48-byte `Command` and 49,192-byte queue-size invariants (DESIGN.md §6)
+  (pinned by `test_memory_alignment`).
 
 ## Dispatcher port notes
 
@@ -149,6 +150,64 @@ tie, higher `node_id` wins) and `merge_op`'s accept/reject rule.
   aggregation (`warp_aggregate_updates`), statistics counters and the dependency-graph
   recalculation kernels — those belong to the GPU execution tiers.
 
+
+## Ported cudaclaw tests (`tests/ported_cudaclaw.rs`)
+
+12 integration tests adapted from cudaclaw's `tests/unit_tests.rs` and the CUDA-free parts
+of `tests/integration_test.rs`. No new dependencies.
+
+From `tests/unit_tests.rs` (nine placeholder tests expanded into real checks over the
+gridclaw API):
+
+- `test_command_creation` — `Command::new`, builder fields, dispatcher constructors.
+- `test_command_validation` — pins host `CommandType` discriminants 0..=9; unknown wire
+  values return `None` rather than `NoOp`.
+- `test_queue_operations` — bounded SPSC push/pop, full-ring rejection, wraparound FIFO.
+- `test_state_transitions` — `Machine` outcomes (`NoOp`/`Value`/`Cell`/`Unsupported`)
+  and `Engine` `step`/`processed` transitions.
+- `test_error_codes` — gridclaw has no numeric error-code table, so adapted to the two
+  real failure paths: unknown command ids are reported via `Outcome::Unsupported`, and a
+  full ring returns the command intact (`Err(cmd)`) instead of dropping it.
+- `test_timestamp_generation` — dispatcher stamps nonzero microsecond timestamps that
+  never move backwards, including across batch submission.
+- `test_batch_operations` — `create_add_batch`/`create_noop_batch`, prioritized batch
+  dispatch, and end-to-end `Engine` execution in priority order.
+- `test_memory_alignment` — primitive alignment, plus the 48-byte host `Command` size,
+  alignment and field offsets (0/4/8/16/24/32/40), and the cudaclaw 49,192-byte queue
+  framing invariant (`QUEUE_SIZE = 1024` × 48-byte commands + 40 metadata bytes, via a
+  test-local `repr(C, packed(8))` mirror). This pins DESIGN.md §6 without adding a C ABI.
+- `test_serialization` — no serde in the crate, so "serialization" is the raw 48-byte
+  representation: copy out/in and compare fields and little-endian field bytes.
+
+From `tests/integration_test.rs` (CUDA-free portions):
+
+- Ported `LatencyResult`, `analyze_latencies` and `print_latency_results`. Adaptation:
+  sort with `f64::total_cmp` so a NaN sample cannot panic, and clamp percentile indices
+  for small sample counts.
+- `test_cell_update_latency` — the original measured a mocked GPU executor with
+  `wait_for_completion`; adapted to the CPU reference path (`Dispatcher::dispatch` +
+  `Engine::step`), checking the final cell value and the latency sample invariants. The
+  original's 10 µs GPU target is reported but only enforced as a loose 1 ms sanity bound
+  on the CPU path.
+- `test_concurrent_updates` — 4 threads × 100 cell updates, each owning its own ring,
+  dispatcher, engine and cell map (as the original gave each thread its own executor);
+  each thread checks its final cell value and analyzes its latencies.
+- Added `test_bridge_engine_and_crdt_agree_on_row_major_cells` (not in the reference) to
+  exercise `SpreadsheetBridge`, `Engine`/`Machine` and `CrdtState` together on the
+  shared row-major `row * cols + col` cell index, including stale-write rejection and
+  merge idempotence.
+
+Skipped as CUDA/GPU-only:
+
+- `test_adaptive_polling` and `test_polling_strategies_comparison` — they exercise
+  `KernelVariant::{Spin, Adaptive, Timed}` GPU persistent-kernel polling strategies.
+  gridclaw's CPU `Engine` is host-pulled (`step`/`drain`) with no adaptive/timed
+  polling; the replacement batching model is in `docs/PHASE2.md`.
+- The `MockExecutor` / `MockCommand` / `MockStats` / `KernelVariant` scaffolding and the
+  `#[ignore]` gates (which existed only because the reference needed CUDA hardware). The
+  adapted tests are real CPU tests and run by default.
+- The reference's `MockExecutor::wait_for_completion` / `get_stats` completion-polling
+  API and `total_cycles`/`idle_cycles` measurement (left zero, as in the reference).
 
 ## Dependencies
 
