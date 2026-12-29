@@ -1,0 +1,13 @@
+[package]
+name = "gridclaw"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+description = "Pure-Rust command queue and cell-grid execution core: the CPU-first heart of the gridclaw engine."
+repository = "https://github.com/SuperInstance/gridclaw"
+readme = "README.md"
+keywords = ["spreadsheet", "crdt", "queue", "lockfree", "gpu"]
+categories = ["data-structures", "concurrency"]
+
+[dependencies]
