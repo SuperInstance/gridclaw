@@ -8,5 +8,5 @@ pub mod machine;
 pub mod queue;
 
 pub use command::{Command, CommandType, QUEUE_SIZE};
-pub use machine::{Engine, Machine, Outcome};
+pub use machine::{Backend, Engine, Machine, Outcome};
 pub use queue::{bounded, Consumer, Producer};

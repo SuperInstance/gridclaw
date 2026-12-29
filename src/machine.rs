@@ -20,6 +20,14 @@ pub enum Outcome {
     Unsupported(u32),
 }
 
+/// A command executor behind the engine.
+///
+/// `Machine` is the CPU reference implementation; Phase 2 GPU backends
+/// implement the same trait so `Engine` stays backend-agnostic.
+pub trait Backend {
+    fn apply(&mut self, cmd: &mut Command) -> Outcome;
+}
+
 /// A cell map driven by commands. This is the reference the GPU backends must match.
 #[derive(Debug, Default)]
 pub struct Machine {
@@ -34,27 +42,7 @@ impl Machine {
     /// Apply one command. Arithmetic writes `cmd.result`; cell commands update
     /// the cell map. Unknown command ids are reported, never executed silently.
     pub fn apply(&mut self, cmd: &mut Command) -> Outcome {
-        match CommandType::from_u32(cmd.cmd_type) {
-            Some(CommandType::NoOp) => Outcome::NoOp,
-            Some(CommandType::Add) => Self::arith(cmd, cmd.data_a + cmd.data_b),
-            Some(CommandType::Subtract) => Self::arith(cmd, cmd.data_a - cmd.data_b),
-            Some(CommandType::Multiply) => Self::arith(cmd, cmd.data_a * cmd.data_b),
-            Some(CommandType::Divide) => Self::arith(cmd, cmd.data_a / cmd.data_b),
-            Some(CommandType::SetCellValue) | Some(CommandType::SpreadsheetEdit) => {
-                self.cells.insert(cmd.id, cmd.data_a);
-                cmd.result = cmd.data_a;
-                Outcome::Cell {
-                    id: cmd.id,
-                    value: cmd.data_a,
-                }
-            }
-            _ => Outcome::Unsupported(cmd.cmd_type),
-        }
-    }
-
-    fn arith(cmd: &mut Command, value: f64) -> Outcome {
-        cmd.result = value;
-        Outcome::Value(value)
+        <Self as Backend>::apply(self, cmd)
     }
 
     pub fn cell(&self, id: u32) -> Option<f64> {
@@ -66,18 +54,49 @@ impl Machine {
     }
 }
 
-/// A consumer plus a `Machine`: drain a queue and execute what it holds.
-pub struct Engine<const N: usize> {
+impl Backend for Machine {
+    /// Apply one command. Arithmetic writes `cmd.result`; cell commands update
+    /// the cell map. Unknown command ids are reported, never executed silently.
+    fn apply(&mut self, cmd: &mut Command) -> Outcome {
+        match CommandType::from_u32(cmd.cmd_type) {
+            Some(CommandType::NoOp) => Outcome::NoOp,
+            Some(CommandType::Add) => arith(cmd, cmd.data_a + cmd.data_b),
+            Some(CommandType::Subtract) => arith(cmd, cmd.data_a - cmd.data_b),
+            Some(CommandType::Multiply) => arith(cmd, cmd.data_a * cmd.data_b),
+            Some(CommandType::Divide) => arith(cmd, cmd.data_a / cmd.data_b),
+            Some(CommandType::SetCellValue) | Some(CommandType::SpreadsheetEdit) => {
+                self.cells.insert(cmd.id, cmd.data_a);
+                cmd.result = cmd.data_a;
+                Outcome::Cell {
+                    id: cmd.id,
+                    value: cmd.data_a,
+                }
+            }
+            _ => Outcome::Unsupported(cmd.cmd_type),
+        }
+    }
+}
+
+fn arith(cmd: &mut Command, value: f64) -> Outcome {
+    cmd.result = value;
+    Outcome::Value(value)
+}
+
+/// A consumer plus a backend: drain a queue and execute what it holds.
+///
+/// `Engine<N>` runs the CPU `Machine`; `Engine<N, B>` runs any `Backend`.
+pub struct Engine<const N: usize, B: Backend = Machine> {
     consumer: Consumer<N>,
-    machine: Machine,
+    backend: B,
     processed: u64,
 }
 
-impl<const N: usize> Engine<N> {
-    pub fn new(consumer: Consumer<N>) -> Self {
+impl<const N: usize, B: Backend> Engine<N, B> {
+    /// Build an engine around an existing backend.
+    pub fn with_backend(consumer: Consumer<N>, backend: B) -> Self {
         Self {
             consumer,
-            machine: Machine::new(),
+            backend,
             processed: 0,
         }
     }
@@ -85,7 +104,7 @@ impl<const N: usize> Engine<N> {
     /// Run the oldest command, if any.
     pub fn step(&mut self) -> Option<Outcome> {
         let mut cmd = self.consumer.pop()?;
-        let outcome = self.machine.apply(&mut cmd);
+        let outcome = self.backend.apply(&mut cmd);
         self.processed += 1;
         Some(outcome)
     }
@@ -99,12 +118,27 @@ impl<const N: usize> Engine<N> {
         n
     }
 
-    pub fn machine(&self) -> &Machine {
-        &self.machine
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
     }
 
     pub fn processed(&self) -> u64 {
         self.processed
+    }
+}
+
+impl<const N: usize> Engine<N, Machine> {
+    /// Build a CPU engine: a consumer drained by a fresh `Machine`.
+    pub fn new(consumer: Consumer<N>) -> Self {
+        Self::with_backend(consumer, Machine::new())
+    }
+
+    pub fn machine(&self) -> &Machine {
+        &self.backend
     }
 }
 
@@ -173,5 +207,31 @@ mod tests {
         assert_eq!(engine.processed(), 3);
         assert_eq!(engine.machine().cell(9), Some(3.5));
         assert_eq!(engine.drain(), 0);
+    }
+
+    #[test]
+    fn engine_runs_a_custom_backend() {
+        struct Doubler {
+            calls: u32,
+        }
+
+        impl Backend for Doubler {
+            fn apply(&mut self, cmd: &mut Command) -> Outcome {
+                self.calls += 1;
+                cmd.result = cmd.data_a * 2.0;
+                Outcome::Value(cmd.result)
+            }
+        }
+
+        let (mut tx, rx) = bounded::<4>();
+        tx.push(Command::new(CommandType::Add, 0).with_data(2.0, 0.0))
+            .unwrap();
+        tx.push(Command::new(CommandType::Add, 1).with_data(5.0, 0.0))
+            .unwrap();
+
+        let mut engine = Engine::with_backend(rx, Doubler { calls: 0 });
+        assert_eq!(engine.drain(), 2);
+        assert_eq!(engine.backend().calls, 2);
+        assert_eq!(engine.processed(), 2);
     }
 }
