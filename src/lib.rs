@@ -5,12 +5,14 @@
 
 pub mod bridge;
 pub mod command;
+pub mod crdt;
 pub mod dispatcher;
 pub mod machine;
 pub mod queue;
 
 pub use bridge::{BridgeConfig, BridgeStats, CellRoot, DataPattern, SpreadsheetBridge};
 pub use command::{Command, CommandType, QUEUE_SIZE};
+pub use crdt::{CrdtState, LwwCell};
 pub use dispatcher::{DispatchPriority, DispatchStats, Dispatcher};
 pub use machine::{Backend, Engine, Machine, Outcome};
 pub use queue::{bounded, Consumer, Producer};
