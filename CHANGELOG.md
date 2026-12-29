@@ -1,0 +1,16 @@
+# Changelog
+
+## 0.2.0 — 2026-12-29
+
+Phase 1: cudaclaw's CUDA-free host logic ported behind a backend trait.
+
+- `Backend` trait; `Engine<N, B: Backend = Machine>` generic over the backend.
+- `Dispatcher`: trimmed host-side dispatch (priority, batching, backpressure) over `Producer`/`Consumer`.
+- `SpreadsheetBridge`: cell roots and formula tracking ported from cudaclaw.
+- `CrdtState` / `LwwCell`: last-writer-wins cell merge (higher timestamp wins, higher node id breaks ties).
+- 62 tests, std only, no dependencies.
+
+## 0.1.0 — 2026-12-29
+
+Phase 0: 48-byte `Command` and `CommandType`, bounded lock-free SPSC ring
+(`Producer`/`Consumer`), CPU `Machine` + `Engine`, 10 tests.
