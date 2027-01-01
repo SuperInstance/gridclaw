@@ -78,6 +78,12 @@ The CPU tier is the reference implementation: every GPU backend must reproduce i
 ## 6. Non-negotiables carried over
 
 - License MIT (from cudaclaw).
-- The 48-byte `Command` size and the 49,192-byte queue size stay as documented constants;
-  any change to them is a breaking change.
+- The 48-byte `Command` layout (size, alignment and field offsets) and the 1024-slot
+  `QUEUE_SIZE` stay documented constants; any change to them is a breaking change. They are
+  pinned by a const assert in `src/command.rs` and `tests/ported_cudaclaw.rs::test_memory_alignment`.
+- The 49,192-byte figure is **cudaclaw's C-ABI `CommandQueueHost` framing** (1024 × 48-byte
+  commands + 40 metadata bytes), mirrored only by a test-local `#[repr(C, packed(8))]` struct in
+  `tests/ported_cudaclaw.rs::test_memory_alignment`. It is compatibility framing, not gridclaw's
+  live queue struct: gridclaw's ring is an internal `Arc<Inner>` allocation whose layout is an
+  implementation detail, not a documented constant.
 - Do not silently turn unknown command ids into `NoOp`: `CommandType::from_u32` returns `Option`.

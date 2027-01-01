@@ -4,11 +4,74 @@
 //! ordering for batches, batch submission and backpressure — with every
 //! CUDA/UnifiedBuffer path (`GpuDispatcher`, `AsyncGpuDispatcher`,
 //! `SpinLockDispatcher`, `LockFreeDispatcher`) dropped. See `docs/PHASE1.md`.
+//!
+//! 0.3.0 semantics:
+//! - Cell-addressed commands (`SetCellValue`, `SpreadsheetEdit`) keep the
+//!   caller's `cmd.id` as their target cell. Other commands receive the
+//!   sequential dispatch id in `cmd.id`, as before.
+//! - `dispatch`/`dispatch_batch` return the sequential dispatch id(s).
+//! - Every dispatched command gets a timestamp from an injectable `Clock`;
+//!   the dispatcher enforces a strictly increasing sequence per instance
+//!   (non-decreasing only if the clock reaches `u64::MAX`). The timestamp is
+//!   stamped once before any backpressure sleep.
+//! - Blocking dispatch panics if the `Consumer` has been dropped; use
+//!   `try_dispatch`/`try_dispatch_batch` or `is_closed` to handle a closed
+//!   ring without panicking.
 
+use std::cmp::Reverse;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::command::{Command, CommandType};
 use crate::queue::Producer;
+
+/// Source of command timestamps.
+///
+/// Implementations need not be monotonic: `Dispatcher` clamps each command's
+/// timestamp so timestamps from one dispatcher never move backwards.
+pub trait Clock {
+    /// Current time in microseconds since an arbitrary epoch.
+    fn now_micros(&mut self) -> u64;
+}
+
+/// Default wall-clock source: microseconds since the Unix epoch.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_micros(&mut self) -> u64 {
+        let micros = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros();
+        micros.min(u64::MAX as u128) as u64
+    }
+}
+
+/// Deterministic logical clock: returns `next` and increments it by one.
+#[derive(Debug, Clone, Copy)]
+pub struct LogicalClock {
+    next: u64,
+}
+
+impl LogicalClock {
+    pub fn new(start: u64) -> Self {
+        Self { next: start }
+    }
+}
+
+impl Default for LogicalClock {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl Clock for LogicalClock {
+    fn now_micros(&mut self) -> u64 {
+        let value = self.next;
+        self.next = self.next.wrapping_add(1);
+        value
+    }
+}
 
 /// Initial backoff when the ring is full (microseconds). From cudaclaw.
 const BACKOFF_INITIAL_US: u64 = 1;
@@ -26,34 +89,50 @@ pub enum DispatchPriority {
 
 /// Dispatch statistics for monitoring performance.
 ///
-/// Gridclaw's ring has no completion channel, so the dispatcher fills
-/// `commands_submitted`, `peak_queue_depth` and `queue_full_count`; the
-/// completion-side fields (`commands_completed`, `commands_failed`,
-/// `total_latency_us`, `average_latency_us`) stay zero here.
+/// Gridclaw's ring has no completion channel, so the dispatcher reports only
+/// submission-side counters. The four always-zero completion-side fields that
+/// existed in 0.2.0 (`commands_completed`, `commands_failed`,
+/// `total_latency_us`, `average_latency_us`) were removed in 0.3.0; completion
+/// is observed by the consumer (`Engine`).
+///
+/// `queue_full_count` counts failed push attempts caused by a full ring
+/// (blocking backpressure retries and failed `try_dispatch` calls).
 #[derive(Debug, Clone, Default)]
 pub struct DispatchStats {
     pub commands_submitted: u64,
-    pub commands_completed: u64,
-    pub commands_failed: u64,
-    pub total_latency_us: u64,
     pub peak_queue_depth: u32,
     pub queue_full_count: u64,
-    pub average_latency_us: f64,
 }
 
 /// Host-side dispatcher that pushes commands into a bounded ring.
-pub struct Dispatcher<const N: usize> {
+///
+/// `C` is the timestamp source; it defaults to `SystemClock`.
+pub struct Dispatcher<const N: usize, C: Clock = SystemClock> {
     producer: Producer<N>,
+    clock: C,
+    last_timestamp: u64,
+    has_timestamp: bool,
     next_id: u32,
     commands_submitted: u64,
     peak_queue_depth: u32,
     queue_full_count: u64,
 }
 
-impl<const N: usize> Dispatcher<N> {
+impl<const N: usize> Dispatcher<N, SystemClock> {
     pub fn new(producer: Producer<N>) -> Self {
+        Self::with_clock(producer, SystemClock)
+    }
+}
+
+impl<const N: usize, C: Clock> Dispatcher<N, C> {
+    /// Build a dispatcher with a custom timestamp source. The dispatcher still
+    /// enforces a strictly increasing timestamp sequence.
+    pub fn with_clock(producer: Producer<N>, clock: C) -> Self {
         Self {
             producer,
+            clock,
+            last_timestamp: 0,
+            has_timestamp: false,
             next_id: 0,
             commands_submitted: 0,
             peak_queue_depth: 0,
@@ -79,6 +158,57 @@ impl<const N: usize> Dispatcher<N> {
         self.dispatch(cmd)
     }
 
+    /// Non-blocking dispatch: one push attempt. Returns `Err(cmd)` (the
+    /// original command, unstamped) when the ring is full or the consumer has
+    /// been dropped. A failed attempt does not consume a dispatch id; a
+    /// full-ring failure increments `queue_full_count`.
+    pub fn try_dispatch(&mut self, cmd: Command) -> Result<u32, Command> {
+        if self.producer.is_closed() {
+            return Err(cmd);
+        }
+        if self.producer.is_full() {
+            self.queue_full_count += 1;
+            return Err(cmd);
+        }
+        let cmd_id = self.next_id;
+        let mut prepared = cmd;
+        if !is_cell_command(&prepared) {
+            prepared.id = cmd_id;
+        }
+        prepared.timestamp = self.next_timestamp();
+        match self.producer.push(prepared) {
+            Ok(()) => {
+                self.next_id = cmd_id.wrapping_add(1);
+                self.commands_submitted += 1;
+                self.update_peak_queue_depth(self.producer.len() as u32);
+                Ok(cmd_id)
+            }
+            // Defensive: the ring can only become less full when the consumer
+            // drains; if it changed anyway return the original command.
+            Err(_) => Err(cmd),
+        }
+    }
+
+    /// Non-blocking batch dispatch: submits commands in order until the first
+    /// failure and returns the commands that were queued, the number queued,
+    /// and the first unqueued command (if any). Ids of queued commands are
+    /// sequential.
+    pub fn try_dispatch_batch(&mut self, commands: Vec<Command>) -> (Vec<u32>, Option<Command>) {
+        let mut ids = Vec::with_capacity(commands.len());
+        for cmd in commands {
+            match self.try_dispatch(cmd) {
+                Ok(id) => ids.push(id),
+                Err(cmd) => return (ids, Some(cmd)),
+            }
+        }
+        (ids, None)
+    }
+
+    /// True once the consumer half of the ring has been dropped.
+    pub fn is_closed(&self) -> bool {
+        self.producer.is_closed()
+    }
+
     /// Dispatch multiple commands in batch. Command ids are assigned in order.
     pub fn dispatch_batch(&mut self, commands: Vec<Command>) -> Vec<u32> {
         let start_id = self.next_id;
@@ -99,7 +229,7 @@ impl<const N: usize> Dispatcher<N> {
         commands: Vec<(Command, DispatchPriority)>,
     ) -> Vec<u32> {
         let mut sorted = commands;
-        sorted.sort_by(|a, b| b.1.cmp(&a.1));
+        sorted.sort_by_key(|(_, priority)| Reverse(*priority));
         let cmds_only: Vec<Command> = sorted.into_iter().map(|(cmd, _)| cmd).collect();
         self.dispatch_batch(cmds_only)
     }
@@ -110,7 +240,6 @@ impl<const N: usize> Dispatcher<N> {
             commands_submitted: self.commands_submitted,
             peak_queue_depth: self.peak_queue_depth,
             queue_full_count: self.queue_full_count,
-            ..DispatchStats::default()
         }
     }
 
@@ -121,11 +250,14 @@ impl<const N: usize> Dispatcher<N> {
         self.queue_full_count = 0;
     }
 
-    /// Submit one command with backpressure: retry while the ring is full using
-    /// exponential backoff, then stamp id/timestamp and push.
+    /// Submit one command with backpressure: stamp id/timestamp once, then
+    /// retry while the ring is full using exponential backoff. Panics if the
+    /// consumer is dropped, because the command could never be delivered.
     fn submit_to_queue(&mut self, mut cmd: Command, cmd_id: u32) {
-        cmd.id = cmd_id;
-        cmd.timestamp = now_micros();
+        if !is_cell_command(&cmd) {
+            cmd.id = cmd_id;
+        }
+        cmd.timestamp = self.next_timestamp();
 
         let mut backoff = BACKOFF_INITIAL_US;
         loop {
@@ -136,6 +268,13 @@ impl<const N: usize> Dispatcher<N> {
                     return;
                 }
                 Err(returned) => {
+                    // Closed ring: the consumer is gone, so retrying can never
+                    // succeed. Fail fast instead of spinning forever.
+                    if self.producer.is_closed() {
+                        panic!(
+                            "gridclaw: Dispatcher consumer dropped; command {cmd_id} cannot be delivered (use try_dispatch or keep the Consumer alive)"
+                        );
+                    }
                     // Queue full - apply backpressure.
                     cmd = returned;
                     self.queue_full_count += 1;
@@ -146,6 +285,22 @@ impl<const N: usize> Dispatcher<N> {
         }
     }
 
+    /// Read the clock and clamp to a strictly increasing sequence (saturating
+    /// at `u64::MAX`), so an injected backwards clock cannot reorder writes.
+    fn next_timestamp(&mut self) -> u64 {
+        let now = self.clock.now_micros();
+        let stamp = if !self.has_timestamp || now > self.last_timestamp {
+            now
+        } else if self.last_timestamp == u64::MAX {
+            u64::MAX
+        } else {
+            self.last_timestamp + 1
+        };
+        self.last_timestamp = stamp;
+        self.has_timestamp = true;
+        stamp
+    }
+
     /// Update peak queue depth.
     fn update_peak_queue_depth(&mut self, depth: u32) {
         if depth > self.peak_queue_depth {
@@ -154,11 +309,11 @@ impl<const N: usize> Dispatcher<N> {
     }
 }
 
-fn now_micros() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros() as u64
+/// Cell-addressed commands keep the caller's `cmd.id` as the target cell.
+#[inline]
+fn is_cell_command(cmd: &Command) -> bool {
+    let kind = cmd.cmd_type;
+    kind == CommandType::SetCellValue as u32 || kind == CommandType::SpreadsheetEdit as u32
 }
 
 /// Create a simple add command for testing.
@@ -197,8 +352,8 @@ mod tests {
     fn test_stats_initialization() {
         let stats = DispatchStats::default();
         assert_eq!(stats.commands_submitted, 0);
-        assert_eq!(stats.commands_completed, 0);
-        assert_eq!(stats.average_latency_us, 0.0);
+        assert_eq!(stats.peak_queue_depth, 0);
+        assert_eq!(stats.queue_full_count, 0);
     }
 
     #[test]

@@ -5,12 +5,17 @@
 
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::command::Command;
 
+#[repr(C)]
 struct Inner<const N: usize> {
+    /// Set when the consumer half is dropped: no command can ever be consumed.
+    /// Kept at the front (away from the hot head/tail line) so reading it on
+    /// every push does not contend with the consumer's head updates.
+    closed: AtomicBool,
     slots: UnsafeCell<[MaybeUninit<Command>; N]>,
     /// Next slot the consumer may read. Only the consumer stores to it.
     head: AtomicUsize,
@@ -42,6 +47,7 @@ pub fn bounded<const N: usize>() -> (Producer<N>, Consumer<N>) {
         slots: UnsafeCell::new(std::array::from_fn(|_| MaybeUninit::<Command>::uninit())),
         head: AtomicUsize::new(0),
         tail: AtomicUsize::new(0),
+        closed: AtomicBool::new(false),
     });
     (
         Producer {
@@ -52,8 +58,12 @@ pub fn bounded<const N: usize>() -> (Producer<N>, Consumer<N>) {
 }
 
 impl<const N: usize> Producer<N> {
-    /// Try to enqueue `cmd`. Returns the command back when the ring is full.
+    /// Try to enqueue `cmd`. Returns the command back when the ring is full
+    /// or when the consumer half has been dropped (the ring is closed).
     pub fn push(&mut self, cmd: Command) -> Result<(), Command> {
+        if self.is_closed() {
+            return Err(cmd);
+        }
         let tail = self.inner.tail.load(Ordering::Relaxed);
         let head = self.inner.head.load(Ordering::Acquire);
         if tail.wrapping_sub(head) >= N {
@@ -85,6 +95,18 @@ impl<const N: usize> Producer<N> {
     /// True when the ring has no free slot.
     pub fn is_full(&self) -> bool {
         self.len() >= N
+    }
+
+    /// True once the matching `Consumer` has been dropped. A closed ring can
+    /// never accept another command: `push` returns `Err(cmd)` immediately.
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::Acquire)
+    }
+}
+
+impl<const N: usize> Drop for Consumer<N> {
+    fn drop(&mut self) {
+        self.inner.closed.store(true, Ordering::Release);
     }
 }
 
@@ -159,6 +181,17 @@ mod tests {
             }
         }
         assert_eq!(next_out, 3000);
+    }
+
+    #[test]
+    fn dropping_consumer_closes_the_ring() {
+        let (mut tx, rx) = bounded::<4>();
+        assert!(!tx.is_closed());
+        drop(rx);
+        assert!(tx.is_closed());
+        let cmd = add(7);
+        assert_eq!(tx.push(cmd), Err(cmd));
+        assert!(tx.is_empty());
     }
 
     #[test]

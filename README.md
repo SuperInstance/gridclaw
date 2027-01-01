@@ -9,18 +9,21 @@ build script.
 The name: **grid** is the cell grid the engine dispatches commands over, and **claw** is the
 worker that holds on to it — carried over from cudaclaw so the lineage is obvious.
 
-## Status: Phase 1 — host logic ported, 93 tests
+## Status: Phase 1 + 0.3.0 correctness slice — 93 tests
+
+Tests: 66 unit + 12 ported-cudaclaw integration + 15 `t1_regressions` integration = **93**
+(`cargo test`, debug and release; 0 doctests). 0.3.0 is a **breaking correctness release**:
+see [CHANGELOG.md](CHANGELOG.md) for migration notes.
 
 | piece | state |
 |---|---|
 | `command` — 48-byte `Command`, `CommandType` | done (Phase 0) |
-| `queue` — bounded lock-free SPSC ring, pure `std` (acquire/release) | done (Phase 0) |
-| `machine` — CPU execution over a cell map, `Backend` trait, generic `Engine<N, B>` | done (Phase 0/1) |
-| `dispatcher` — trimmed host-side dispatch (priority, batch, backpressure) | done (Phase 1) |
-| `bridge` — `SpreadsheetBridge`: cell roots and formula tracking | done (Phase 1) |
+| `queue` — bounded lock-free SPSC ring, pure `std` (acquire/release), close detection when the consumer is dropped | done (Phase 0, updated 0.3.0) |
+| `machine` — CPU execution over a cell map, `Backend` trait, generic `Engine<N, B>`. Cell commands write the map; arithmetic writes `cmd.result` only | done (Phase 0/1) |
+| `dispatcher` — host-side dispatch (priority, batch, backpressure); cell commands keep their target cell id, timestamps are monotonic from an injectable `Clock`, non-blocking `try_dispatch`, closed-consumer detection | done (Phase 1, updated 0.3.0) |
+| `bridge` — `SpreadsheetBridge`: cell roots and formula dependency metadata; **no formula evaluation or recalculation**; bounds-checked cell addressing | done (Phase 1, updated 0.3.0) |
 | `crdt` — LWW cell merge with timestamp and node tie-break | done (Phase 1) |
-| portable seam — default `apply_batch`/`flush`, batched `Engine::drain`, canonical schema tests | done (Phase 2 steps 2–3) |
-| portable GPU backend | Phase 2 — design in [docs/PHASE2.md](docs/PHASE2.md); probe result in [docs/PHASE2-FEASIBILITY.md](docs/PHASE2-FEASIBILITY.md) (cubecl does not build today; cudarc + SASS cubin is the first backend) |
+| portable GPU backend (cubecl) | Phase 2 — design in [docs/PHASE2.md](docs/PHASE2.md) |
 | CUDA extras (cudarc), optional | Phase 3 |
 
 ## Quick start

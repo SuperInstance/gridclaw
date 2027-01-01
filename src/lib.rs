@@ -13,6 +13,8 @@ pub mod queue;
 pub use bridge::{BridgeConfig, BridgeStats, CellRoot, DataPattern, SpreadsheetBridge};
 pub use command::{Command, CommandType, QUEUE_SIZE};
 pub use crdt::{CrdtState, LwwCell};
-pub use dispatcher::{DispatchPriority, DispatchStats, Dispatcher};
+pub use dispatcher::{
+    Clock, DispatchPriority, DispatchStats, Dispatcher, LogicalClock, SystemClock,
+};
 pub use machine::{Backend, Engine, Machine, Outcome};
 pub use queue::{bounded, Consumer, Producer};
