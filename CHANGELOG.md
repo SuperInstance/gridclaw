@@ -58,6 +58,40 @@ parser edge cases (`A0` alias, lowercase/`$`, function-like tokens), B11 unbound
 expansion / O(n²) dedup, ring counter-wrap alignment for non-power-of-two N (R5) and cache
 padding (R6).
 
+### Also in 0.3.0: Phase 2 steps 2–3
+
+Phase 2 steps 2–3: portable batch/lifecycle seam and canonical schema tests. No GPU dependency, still `std` only.
+
+- `Backend` gains defaulted `apply_batch(&mut [Command]) -> Vec<Outcome>` (per-command default)
+  and `flush(&mut self)` (no-op default); existing backends keep compiling unchanged.
+- `Engine<N, B>` adds a batched `drain` path: pops up to `batch_max` commands into an engine-owned
+  buffer, calls `apply_batch` once, then falls back to `step`/`apply` for any remainder. The
+  bound defaults to `QUEUE_SIZE` (1024), is clamped to the ring capacity `N`, and is configurable
+  via `Engine::with_backend_and_batch_max` (`0` disables batching). Outcomes stay one-per-command
+  in submission order; `processed()` and `drain()`'s return value are unchanged.
+- New `tests/canonical_schema.rs`: pins the published 0..=9 `CommandType` numbering, rejects
+  unknown ids, and asserts the 48-byte `Command` layout/offsets from `docs/PHASE2.md` §6. No
+  numbering or layout changed.
+- New `tests/batch_drain.rs` plus unit tests: order preservation vs `step`, mixed batch sizes,
+  clamped bounds, a custom backend recording batch lengths, default `apply_batch` matching
+  per-command behaviour, and `flush` default/override.
+- `docs/PHASE2.md` §12 steps 2–3 marked landed (step 1 already answered in §13).
+- 74 → 93 tests, std only, no dependencies.
+
+## 0.2.1 — 2026-12-29
+
+Republish from HEAD so the crate on crates.io matches the repository, plus the Phase 2 probe result.
+
+- The published 0.2.0 tarball predated two commits and was missing `tests/ported_cudaclaw.rs` and
+  `docs/PHASE2.md`, which the README links to. 0.2.1 is cut from HEAD and contains both.
+- New `docs/PHASE2-FEASIBILITY.md`: cubecl 0.12.0-pre.4 does not build (cudarc 0.19.10 rejects
+  CUDA 13.5; `pliron-llvm` is broken against LLVM 23), wgpu/naga is ruled out because WGSL has no
+  `f64`, and cudarc 0.19.10 + an nvcc-precompiled SASS cubin works on Thor. PTX JIT does not:
+  toolkit 13.5 emits PTX ISA 9.5, which driver 595.113 cannot JIT.
+- `docs/PHASE2.md` gained a status update and §13 pointing at the probe result.
+- No code changes: same 74 tests, `std` only, no dependencies.
+
+
 ## 0.2.0 — 2026-12-29
 
 Phase 1: cudaclaw's CUDA-free host logic ported behind a backend trait.
