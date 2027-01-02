@@ -6,6 +6,13 @@
 //! the ramification event producer. Cell values are kept in a `Machine` keyed by
 //! `row * cols + col` (the same row-major index the CUDA CRDT kernels use).
 //!
+//! Contract note: this is metadata and dependency tracking only. It does not
+//! evaluate formulas or recalculate dependents; cell edits are applied to the
+//! bridge's private `Machine` through a `SetCellValue` command. Edits and
+//! queries use bounds-checked cell addressing: coordinates outside
+//! `row < rows && col < cols` are ignored / return `None` rather than aliasing
+//! an in-grid cell.
+//!
 //! Dropped as CUDA/runtime-only (see `docs/PHASE1.md`): `serde` derives,
 //! `CellAgentGrid`, `GeometricTwinMap`, `FiberRegistry`, `export_report` /
 //! `BridgeReport`, the CLI helpers (`run_demo`, `show_status`,
@@ -273,6 +280,11 @@ impl SpreadsheetBridge {
     /// Records the access, writes the value into the `Machine`, and buffers the
     /// edit for pattern analysis.
     pub fn on_cell_edit(&mut self, row: u32, col: u32, value: f64) {
+        // Out-of-grid coordinates are ignored: they never alias an in-grid
+        // cell and never reach the Machine or the edit buffer.
+        let Some(cell_id) = self.cell_index(row, col) else {
+            return;
+        };
         let key = cell_key(row, col);
 
         // Update root access tracking.
@@ -292,7 +304,6 @@ impl SpreadsheetBridge {
         }
 
         // Write the value through the cell map (row-major cell id).
-        let cell_id = self.cell_index(row, col);
         let mut cmd = Command::new(CommandType::SetCellValue, cell_id).with_data(value, 0.0);
         self.machine.apply(&mut cmd);
 
@@ -300,14 +311,21 @@ impl SpreadsheetBridge {
         self.recent_edits.push((row, col, value));
     }
 
-    /// Row-major cell id, matching the CUDA CRDT kernel's `get_index`.
-    fn cell_index(&self, row: u32, col: u32) -> u32 {
-        row.saturating_mul(self.cols).saturating_add(col)
+    /// Row-major cell id matching the CUDA CRDT kernel's `get_index`, or
+    /// `None` when `(row, col)` is outside the grid or the id would overflow
+    /// `u32`. No saturating arithmetic: coordinates cannot collide.
+    fn cell_index(&self, row: u32, col: u32) -> Option<u32> {
+        if row >= self.rows || col >= self.cols {
+            return None;
+        }
+        row.checked_mul(self.cols)?.checked_add(col)
     }
 
-    /// Current value stored in the `Machine` for a cell position.
+    /// Current value stored in the `Machine` for a cell position, or `None`
+    /// when the position is outside the grid or has no value.
     pub fn cell_value(&self, row: u32, col: u32) -> Option<f64> {
-        self.machine.cell(self.cell_index(row, col))
+        self.cell_index(row, col)
+            .and_then(|id| self.machine.cell(id))
     }
 
     /// The underlying cell map.
@@ -517,7 +535,7 @@ impl SpreadsheetBridge {
         }
 
         // Drain and return events.
-        let events: Vec<_> = self.pending_events.drain(..).collect();
+        let events: Vec<_> = std::mem::take(&mut self.pending_events);
         self.total_events += events.len() as u64;
         events
     }
@@ -670,8 +688,10 @@ impl SpreadsheetBridge {
         let raw_threads = chain_length;
         let warp_size = 32u32;
 
-        let threads = ((raw_threads + warp_size - 1) / warp_size) * warp_size;
-        let threads = threads.min(self.config.max_spawn_threads);
+        let threads = raw_threads
+            .div_ceil(warp_size)
+            .saturating_mul(warp_size)
+            .min(self.config.max_spawn_threads);
 
         let block_size = if threads <= self.config.min_block_size {
             self.config.min_block_size
@@ -690,7 +710,7 @@ impl SpreadsheetBridge {
 
     /// Analyze the buffered recent edits for spatial patterns.
     fn analyze_edit_batch(&mut self) {
-        let edits: Vec<(u32, u32, f64)> = self.recent_edits.drain(..).collect();
+        let edits: Vec<(u32, u32, f64)> = std::mem::take(&mut self.recent_edits);
 
         if edits.is_empty() {
             return;
@@ -703,7 +723,11 @@ impl SpreadsheetBridge {
             let min_col = edits.iter().map(|e| e.1).min().unwrap();
             let max_col = edits.iter().map(|e| e.1).max().unwrap();
 
-            let region_area = (max_row - min_row + 1) * (max_col - min_col + 1);
+            // Checked arithmetic: span and area are computed in u64/u128 so an
+            // extreme edit coordinate can never overflow or panic.
+            let span_rows = u64::from(max_row) - u64::from(min_row) + 1;
+            let span_cols = u64::from(max_col) - u64::from(min_col) + 1;
+            let region_area = u128::from(span_rows) * u128::from(span_cols);
             let fill_ratio = edits.len() as f64 / region_area as f64;
 
             if fill_ratio > 0.5 && region_area > 1 {
@@ -926,17 +950,20 @@ fn parse_formula_dependencies(formula: &str, max_rows: u32, max_cols: u32) -> Ve
                                     let end_col = col_letters_to_index(&end_col_str);
                                     let end_row = end_row_1based.saturating_sub(1);
 
-                                    let start_r = row_0based.min(end_row);
-                                    let end_r = row_0based.max(end_row);
-                                    let start_c = col_0based.min(end_col);
-                                    let end_c = col_0based.max(end_col);
+                                    if let (Some(col_0based), Some(end_col)) = (col_0based, end_col)
+                                    {
+                                        let start_r = row_0based.min(end_row);
+                                        let end_r = row_0based.max(end_row);
+                                        let start_c = col_0based.min(end_col);
+                                        let end_c = col_0based.max(end_col);
 
-                                    if max_rows > 0 && max_cols > 0 {
-                                        for r in start_r..=end_r.min(max_rows - 1) {
-                                            for c in start_c..=end_c.min(max_cols - 1) {
-                                                let key = cell_key(r, c);
-                                                if !deps.contains(&key) {
-                                                    deps.push(key);
+                                        if max_rows > 0 && max_cols > 0 {
+                                            for r in start_r..=end_r.min(max_rows - 1) {
+                                                for c in start_c..=end_c.min(max_cols - 1) {
+                                                    let key = cell_key(r, c);
+                                                    if !deps.contains(&key) {
+                                                        deps.push(key);
+                                                    }
                                                 }
                                             }
                                         }
@@ -948,10 +975,12 @@ fn parse_formula_dependencies(formula: &str, max_rows: u32, max_cols: u32) -> Ve
                     }
 
                     // Single cell reference.
-                    if row_0based < max_rows && col_0based < max_cols {
-                        let key = cell_key(row_0based, col_0based);
-                        if !deps.contains(&key) {
-                            deps.push(key);
+                    if let Some(col_0based) = col_0based {
+                        if row_0based < max_rows && col_0based < max_cols {
+                            let key = cell_key(row_0based, col_0based);
+                            if !deps.contains(&key) {
+                                deps.push(key);
+                            }
                         }
                     }
                     continue;
@@ -966,18 +995,29 @@ fn parse_formula_dependencies(formula: &str, max_rows: u32, max_cols: u32) -> Ve
 }
 
 /// Convert column letters (A, B, ..., Z, AA, ...) to a 0-based index.
-fn col_letters_to_index(letters: &str) -> u32 {
+///
+/// Returns `None` when the string is empty, contains a non-uppercase letter,
+/// or the index would exceed `u32::MAX`. Checked arithmetic: no panic and no
+/// wrapping on any input length.
+fn col_letters_to_index(letters: &str) -> Option<u32> {
     let mut index = 0u32;
     for ch in letters.chars() {
-        index = index * 26 + (ch as u32 - 'A' as u32 + 1);
+        if !ch.is_ascii_uppercase() {
+            return None;
+        }
+        let digit = ch as u32 - 'A' as u32 + 1;
+        index = index.checked_mul(26)?.checked_add(digit)?;
     }
-    index.saturating_sub(1)
+    index.checked_sub(1)
 }
 
 /// Convert a 0-based column index to spreadsheet column letters.
+///
+/// Uses wider arithmetic internally, so every `u32` (including `u32::MAX`)
+/// converts without overflow or panic.
 pub fn col_index_to_letters(col: u32) -> String {
     let mut result = String::new();
-    let mut c = col + 1;
+    let mut c = u64::from(col) + 1;
     while c > 0 {
         c -= 1;
         result.insert(0, (b'A' + (c % 26) as u8) as char);
@@ -1067,10 +1107,45 @@ mod tests {
 
     #[test]
     fn test_col_letters_to_index() {
-        assert_eq!(col_letters_to_index("A"), 0);
-        assert_eq!(col_letters_to_index("B"), 1);
-        assert_eq!(col_letters_to_index("Z"), 25);
-        assert_eq!(col_letters_to_index("AA"), 26);
+        assert_eq!(col_letters_to_index("A"), Some(0));
+        assert_eq!(col_letters_to_index("B"), Some(1));
+        assert_eq!(col_letters_to_index("Z"), Some(25));
+        assert_eq!(col_letters_to_index("AA"), Some(26));
+    }
+
+    #[test]
+    fn test_col_letters_overflow_returns_none() {
+        // "ABCDEFG" still fits in u32, but 8 letters (and seven Z's) exceed
+        // u32::MAX; they must return None, not panic or wrap.
+        assert_eq!(col_letters_to_index("ABCDEFG"), Some(334_123_302));
+        assert_eq!(col_letters_to_index("ZZZZZZZ"), None);
+        assert_eq!(col_letters_to_index("ABCDEFGH"), None);
+        assert_eq!(col_letters_to_index(""), None);
+        assert_eq!(col_letters_to_index("a"), None);
+        assert_eq!(col_letters_to_index(&"A".repeat(1000)), None);
+    }
+
+    #[test]
+    fn test_col_index_to_letters_max_does_not_overflow() {
+        let letters = col_index_to_letters(u32::MAX);
+        assert!(!letters.is_empty());
+        assert!(letters.chars().all(|c| c.is_ascii_uppercase()));
+        assert_eq!(letters, "MWLQKWV");
+    }
+
+    #[test]
+    fn test_analyze_edit_batch_extreme_coords_do_not_overflow() {
+        let mut bridge = SpreadsheetBridge::new(4, 4);
+        // Inject extreme coordinates directly (bypassing on_cell_edit bounds
+        // checks) to exercise the region-area arithmetic itself.
+        bridge.recent_edits = vec![
+            (0, 0, 1.0),
+            (0, u32::MAX, 2.0),
+            (u32::MAX, 0, 3.0),
+            (u32::MAX, u32::MAX, 4.0),
+        ];
+        bridge.analyze_edit_batch();
+        assert!(bridge.recent_edits.is_empty());
     }
 
     #[test]

@@ -43,15 +43,19 @@ Non-goals for Phase 2:
   `Outcome::{Value(f64), Cell { id, value }, NoOp, Unsupported(u32)}`; `Machine` (CPU reference
   `HashMap<u32, f64>`); `Engine<N, B: Backend = Machine>` with `step()`, `drain()`,
   `processed()`, `with_backend`.
-- `src/dispatcher.rs`: host-side `Dispatcher<N>` over `Producer<N>`: stamps a monotonic `id`
-  and microsecond `timestamp`, batch submission, stable priority ordering for batches,
-  backpressure retry. Note: `submit_to_queue` overwrites `cmd.id` with the dispatch id, so for
-  cell commands the dispatch id doubles as the cell id (covered by tests today).
+- `src/dispatcher.rs`: host-side `Dispatcher<N, C = SystemClock>` over `Producer<N>`:
+  returns a sequential dispatch `id`, stamps a per-dispatcher strictly increasing microsecond
+  `timestamp` from an injectable `Clock`, batch submission, stable priority ordering for
+  batches, backpressure retry with closed-consumer detection, non-blocking `try_dispatch`.
+  0.3.0: cell commands (`SetCellValue`, `SpreadsheetEdit`) keep their target `cmd.id`; other
+  commands receive the dispatch id in `cmd.id`.
 - `src/crdt.rs`: `CrdtState`/`LwwCell` LWW merge keyed by `u32` cell id; higher `timestamp`,
   then higher `node_id`, then higher value by `f64::total_cmp` (gridclaw's deliberate
   order-independent tie-break); `set`/`merge`/`get`/`cells`.
-- `src/bridge.rs`: `SpreadsheetBridge` writes cell values into its own `Machine` keyed by
-  row-major `row * cols + col` — the same index `smart_crdt.cuh:92` uses (`get_index`).
+- `src/bridge.rs`: `SpreadsheetBridge` is metadata + dependency tracking only (no formula
+  evaluation/recalculation); it writes cell values into its own `Machine` keyed by
+  bounds-checked row-major `row * cols + col` — the same index `smart_crdt.cuh:92` uses
+  (`get_index`). Out-of-grid edits are ignored.
 
 ## 3. Verified cudaclaw facts Phase 2 must fix
 
@@ -111,7 +115,7 @@ method in §5.
 
 ## 5. Backend trait evolution
 
-Current trait (`src/machine.rs:20-31`):
+Current trait (`src/machine.rs:27-33`):
 
 ```rust
 pub trait Backend {
@@ -293,8 +297,11 @@ structs. Latency figures must be measured in the Phase 2 spike; no target is cla
   ops like division across devices — **unverified** until measured).
 - `CrdtState`/`LwwCell` stays the merge reference; the GPU merge path must match its
   commutative/associative/idempotent results including the value tie-break.
-- `SpreadsheetBridge` (formula graphs, roots, hotness, ramification events) stays CPU-only and
-  emits `Command`s; `Dispatcher`, `queue`, `command` remain `std`-only.
+- `SpreadsheetBridge` (formula graphs, roots, hotness, ramification events) stays CPU-only
+  and is metadata-only: it applies `Command`s internally to its own `Machine`
+  (`machine()` / `cell_value()`), does not evaluate formulas or recalculate dependents, and
+  does not emit commands to an external queue/`Backend`. `Dispatcher`, `queue`,
+  `command` remain `std`-only.
 - The default build (`cargo test`, no features) must remain dependency-free. Conformance tests
   live in the GPU crate/feature and are skipped when no GPU backend/device is available; the CPU
   suite is the oracle.

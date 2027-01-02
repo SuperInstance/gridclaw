@@ -1,8 +1,10 @@
 # Phase 1 — porting cudaclaw's host logic
 
-Status: **complete (74 tests)**. Delivered: the `Backend` trait + generic `Engine`, the
-trimmed host-side `Dispatcher`, the trimmed `SpreadsheetBridge`, the new LWW `crdt`
-module and the ported CUDA-free cudaclaw tests (`tests/ported_cudaclaw.rs`).
+Status: **complete (0.2.0: 74 tests; 0.3.0: 93 tests = 66 unit + 12 ported + 15 regression)**.
+Delivered: the `Backend` trait + generic `Engine`, the trimmed host-side `Dispatcher`, the
+trimmed `SpreadsheetBridge`, the new LWW `crdt` module and the ported CUDA-free cudaclaw tests
+(`tests/ported_cudaclaw.rs`). See "0.3.0 correctness updates" at the end for the changes since
+the initial port.
 
 ## Module map (from the all-night plan §3(e))
 
@@ -34,8 +36,9 @@ Port order: dispatcher → spreadsheet_bridge → crdt → port tests.
 - [x] `src/crdt.rs` LWW cell merge (new code, `kernels/crdt_engine.cuh` semantics,
   deviations documented below).
 - [x] Port the remaining non-CUDA cudaclaw unit tests (`tests/ported_cudaclaw.rs`, 12 tests).
-- [x] Keep the 48-byte `Command` and 49,192-byte queue-size invariants (DESIGN.md §6)
-  (pinned by `test_memory_alignment`).
+- [x] Keep the 48-byte `Command` layout and `QUEUE_SIZE = 1024` invariants; the 49,192-byte
+  figure is cudaclaw's C-ABI framing mirrored only by a test-local struct (DESIGN.md §6,
+  `test_memory_alignment`).
 
 ## Dispatcher port notes
 
@@ -43,26 +46,33 @@ Ported (genuinely CUDA-free host logic):
 
 - `DispatchPriority` ordering (`Low < Normal < High < Critical`).
 - `DispatchStats` shape and default.
-- `Dispatcher<N>` over `Producer<N>`: monotonic command ids, microsecond timestamp stamping,
-  `dispatch_batch` with sequential ids, `dispatch_batch_prioritized` (stable sort, highest
-  priority first), backpressure (blocking retry with 1 µs → 100 µs exponential backoff and a
-  queue-full counter), peak queue depth, `get_stats` / `reset_stats`.
+- `Dispatcher<N>` over `Producer<N>`: sequential (wrapping) dispatch ids returned to the
+  caller, microsecond timestamp stamping from an injectable `Clock` (strictly increasing per
+  dispatcher; 0.3.0), `dispatch_batch` with sequential ids, `dispatch_batch_prioritized`
+  (stable sort, highest priority first), backpressure (blocking retry with 1 µs → 100 µs
+  exponential backoff and a queue-full counter), peak queue depth, `get_stats` /
+  `reset_stats`. 0.3.0: cell commands (`SetCellValue`, `SpreadsheetEdit`) keep their target
+  `cmd.id`; non-cell commands are stamped with the dispatch id as in 0.2.0. `try_dispatch` /
+  `try_dispatch_batch` are non-blocking, and blocking dispatch panics if the consumer was
+  dropped instead of spinning forever.
 - Convenience constructors `create_add_command`, `create_add_batch`,
   `create_noop_command`, `create_noop_batch`.
 
 Adapted:
 
 - `dispatch` / `dispatch_batch` return the assigned command ids (`u32`) instead of
-  `DispatchResult`. Gridclaw's SPSC ring has no completion channel, so completion-side stats
-  (`commands_completed`, `commands_failed`, `total_latency_us`, `average_latency_us`)
-  stay zero on the dispatcher side; completion is observed by the consumer (`Engine`).
+  `DispatchResult`. Gridclaw's SPSC ring has no completion channel, so 0.3.0 removed the four
+  always-zero completion-side stats fields (`commands_completed`, `commands_failed`,
+  `total_latency_us`, `average_latency_us`); completion is observed by the consumer (`Engine`).
 - `dispatch_with_priority` accepts the priority and submits like `dispatch`, matching the
   original: its own comment says priority does not yet order single commands and that a full
   implementation would use multiple priority queues (there is no priority queue in the original).
 - Backpressure retries until space frees (the original `submit_to_queue` also loops without a
   timeout). Batch commands are pushed one at a time, so a batch larger than the ring cannot
   deadlock; the original reserved whole-batch space and would block forever if
-  `commands.len() > QUEUE_SIZE`.
+  `commands.len() > QUEUE_SIZE`. 0.3.0: the retry loop detects a dropped `Consumer` (ring
+  closed flag) and panics with a clear message instead of spinning; `try_dispatch` returns
+  `Err(cmd)` for full or closed rings without consuming a dispatch id.
 
 Dropped as CUDA / GPU-only (not ported):
 
@@ -211,5 +221,30 @@ Skipped as CUDA/GPU-only:
 
 ## Dependencies
 
-No new dependencies: `std` only. `src/queue.rs` already provides the SPSC ring and is
-unchanged.
+No new dependencies: `std` only. `src/queue.rs` provides the SPSC ring (0.3.0 adds the
+consumer-drop close flag).
+
+## 0.3.0 correctness updates (T1)
+
+Applied in a working copy per the 0.2.0 baseline audit; `Command` layout, enum numbering and
+`QUEUE_SIZE` are unchanged and dependencies remain zero.
+
+- **B1:** `Dispatcher` preserves `cmd.id` for `SetCellValue`/`SpreadsheetEdit`; returns the
+  dispatch sequence id from `dispatch`/`dispatch_batch`/`try_dispatch`. Four ported tests that
+  asserted the old clobbering were rewritten to assert correct addressing.
+- **B2:** `Clock` trait + `SystemClock` (default) + `LogicalClock`; `Dispatcher::with_clock`
+  injects a clock; timestamps are strictly increasing per dispatcher (non-decreasing at
+  `u64::MAX`), stamped before backpressure sleep.
+- **B3:** `Consumer::drop` closes the ring; `Producer::is_closed`, `push` returns `Err(cmd)`
+  when closed; `try_dispatch`/`try_dispatch_batch`/`is_closed`; blocking dispatch panics if
+  the consumer was dropped.
+- **B4:** `col_letters_to_index` returns `Option<u32>` with checked arithmetic;
+  `col_index_to_letters` uses `u64` internally so `u32::MAX` works.
+- **B5:** `analyze_edit_batch` computes spans/area in `u64`/`u128` (no overflow).
+- **B8:** `cell_index` returns `Option<u32>` with bounds + checked arithmetic; out-of-grid
+  edits are ignored and `cell_value` returns `None`; no aliasing/saturating collisions.
+- Docs: DESIGN §6 queue-size framing corrected; PHASE2 §5 line ref and §9 bridge contract
+  corrected; README/CHANGELOG test counts updated; 4 clippy style warnings fixed.
+- Tests: 93 total (66 unit + 12 ported + 15 `t1_regressions`), 0 doctests; clippy and doc
+  clean with `-D warnings` in debug and release. Not addressed here: B6, B7, B9, B10, B11,
+  R5, R6.

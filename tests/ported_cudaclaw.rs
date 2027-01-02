@@ -229,24 +229,26 @@ fn test_batch_operations() {
     assert_eq!(noops[99].id, 99);
 
     // `dispatch_batch_prioritized` sorts Critical > High > Normal > Low and
-    // stamps sequential command ids (which `Machine` uses as cell ids).
+    // returns sequential dispatch ids while preserving each cell command's
+    // target cell id (0.3.0: cell commands are no longer clobbered with the
+    // dispatch sequence id).
     let (tx, rx) = bounded::<8>();
     let mut dispatcher = Dispatcher::new(tx);
     let batch = vec![
         (
-            Command::new(CommandType::SetCellValue, 0).with_data(1.0, 0.0),
+            Command::new(CommandType::SetCellValue, 10).with_data(1.0, 0.0),
             DispatchPriority::Low,
         ),
         (
-            Command::new(CommandType::SetCellValue, 0).with_data(2.0, 0.0),
+            Command::new(CommandType::SetCellValue, 20).with_data(2.0, 0.0),
             DispatchPriority::Critical,
         ),
         (
-            Command::new(CommandType::SetCellValue, 0).with_data(3.0, 0.0),
+            Command::new(CommandType::SetCellValue, 30).with_data(3.0, 0.0),
             DispatchPriority::Normal,
         ),
         (
-            Command::new(CommandType::SetCellValue, 0).with_data(4.0, 0.0),
+            Command::new(CommandType::SetCellValue, 40).with_data(4.0, 0.0),
             DispatchPriority::High,
         ),
     ];
@@ -255,12 +257,16 @@ fn test_batch_operations() {
 
     let mut engine = Engine::new(rx);
     assert_eq!(engine.drain(), 4);
-    // Priority order Critical(2.0), High(4.0), Normal(3.0), Low(1.0) lands in
-    // cells 0..=3.
-    assert_eq!(engine.machine().cell(0), Some(2.0));
-    assert_eq!(engine.machine().cell(1), Some(4.0));
-    assert_eq!(engine.machine().cell(2), Some(3.0));
-    assert_eq!(engine.machine().cell(3), Some(1.0));
+    // Priority order Critical(2.0@20), High(4.0@40), Normal(3.0@30),
+    // Low(1.0@10) lands in each command's own target cell; dispatch ids
+    // 0..=3 never become cell ids.
+    assert_eq!(engine.machine().cell(20), Some(2.0));
+    assert_eq!(engine.machine().cell(40), Some(4.0));
+    assert_eq!(engine.machine().cell(30), Some(3.0));
+    assert_eq!(engine.machine().cell(10), Some(1.0));
+    for clobbered in 0..4u32 {
+        assert_eq!(engine.machine().cell(clobbered), None);
+    }
 }
 
 /// `test_memory_alignment`: primitive alignment, the 48-byte host `Command`
@@ -289,8 +295,9 @@ fn test_memory_alignment() {
     assert_eq!(offset(&cmd.batch_data as *const u64 as *const u8), 40);
 
     // cudaclaw's CommandQueueHost framing: 1024 × 48-byte commands + 40 bytes
-    // of queue metadata = 49,192 bytes. Kept as a documented compatibility
-    // invariant even though gridclaw's own ring stores atomic indices instead.
+    // of queue metadata = 49,192 bytes. This test-local mirror pins the legacy
+    // C-ABI framing only; gridclaw's live ring is an internal Arc<Inner>
+    // allocation with a different layout (see DESIGN.md §6).
     assert_eq!(QUEUE_SIZE, 1024);
     #[repr(C, packed(8))]
     struct LegacyCommandQueue {
@@ -424,6 +431,11 @@ fn print_latency_results(result: &LatencyResult) {
 /// GPU executor with `wait_for_completion`; here the measured path is the
 /// CPU reference: `Dispatcher::dispatch` (ring push) + `Engine::step`
 /// (`Machine::apply`). The GPU replacement is Phase 2.
+///
+/// 0.3.0: this test previously relied on the B1 defect (the dispatcher
+/// overwrote `cmd.id`, so target cell 0 became cell N). It now asserts correct
+/// addressing: the command keeps its target cell id and the dispatch sequence
+/// id never becomes a cell id.
 #[test]
 fn test_cell_update_latency() {
     const WARMUP_ITERATIONS: usize = 50;
@@ -448,12 +460,13 @@ fn test_cell_update_latency() {
         latencies.push(latency_us);
     }
 
-    // Dispatcher-stamped command ids double as cell ids for cell commands.
-    let last_cell = (WARMUP_ITERATIONS + TEST_ITERATIONS - 1) as u32;
-    assert_eq!(
-        engine.machine().cell(last_cell),
-        Some((TEST_ITERATIONS - 1) as f64)
-    );
+    // Cell commands keep their target cell id (0.3.0): every update targeted
+    // cell 0, so cell 0 holds the final value and the dispatch sequence ids
+    // never become cell ids.
+    assert_eq!(engine.machine().cell(0), Some((TEST_ITERATIONS - 1) as f64));
+    assert_eq!(engine.machine().cell_count(), 1);
+    let last_dispatch_id = (WARMUP_ITERATIONS + TEST_ITERATIONS - 1) as u32;
+    assert_eq!(engine.machine().cell(last_dispatch_id), None);
 
     let result = analyze_latencies(&latencies);
     print_latency_results(&result);
@@ -503,11 +516,14 @@ fn test_concurrent_updates() {
                     latencies.push(start.elapsed().as_secs_f64() * 1_000_000.0);
                 }
 
-                let last_cell = UPDATES_PER_THREAD - 1;
+                // 0.3.0: each command keeps its explicit target cell id
+                // (thread_id * 100 + i) instead of the dispatch id 0..99.
+                let last_cell = thread_id * 100 + (UPDATES_PER_THREAD - 1);
                 assert_eq!(
                     engine.machine().cell(last_cell),
-                    Some(thread_id as f64 * 1000.0 + last_cell as f64)
+                    Some(thread_id as f64 * 1000.0 + (UPDATES_PER_THREAD - 1) as f64)
                 );
+                assert_eq!(engine.machine().cell_count(), UPDATES_PER_THREAD as usize);
                 let result = analyze_latencies(&latencies);
                 (thread_id, result, engine.processed())
             })
@@ -531,17 +547,19 @@ fn test_concurrent_updates() {
 /// Integration across the Phase 1 pieces: `Dispatcher` → `Engine`/`Machine`
 /// uses the same row-major cell ids as `SpreadsheetBridge` and the CUDA CRDT
 /// kernels (`row * cols + col`), and `CrdtState` merge converges on the same
-/// key space. Uses a 1-row grid so dispatcher-assigned ids equal cell ids.
+/// key space. 0.3.0: the grid is 2×3 and edits hit non-sequential cell ids
+/// (0, 4, 2) so the test proves the dispatcher preserves the target cell id
+/// instead of overwriting it with dispatch ids 0, 1, 2 (B1).
 #[test]
 fn test_bridge_engine_and_crdt_agree_on_row_major_cells() {
-    let (rows, cols) = (1u32, 3u32);
+    let (rows, cols) = (2u32, 3u32);
     let (tx, rx) = bounded::<16>();
     let mut dispatcher = Dispatcher::new(tx);
     let mut engine = Engine::new(rx);
     let mut bridge = SpreadsheetBridge::new(rows, cols);
     let mut crdt = CrdtState::new();
 
-    let edits = [(0u32, 0u32, 1.5f64), (0, 1, 9.0), (0, 2, -4.25)];
+    let edits = [(0u32, 0u32, 1.5f64), (1, 1, 9.0), (0, 2, -4.25)];
     for &(row, col, value) in &edits {
         let cell = row * cols + col;
         bridge.on_cell_edit(row, col, value);
@@ -566,6 +584,6 @@ fn test_bridge_engine_and_crdt_agree_on_row_major_cells() {
     assert_eq!(crdt.merge(&replica), 1);
     assert_eq!(crdt.get(1), Some(99.0));
     assert_eq!(crdt.merge(&replica), 0); // idempotent
-    assert_eq!(replica.merge(&crdt), 2); // cells 0 and 2 filled in
+    assert_eq!(replica.merge(&crdt), 3); // cells 0, 4 and 2 filled in
     assert_eq!(replica.get(1), Some(99.0));
 }
